@@ -1,66 +1,213 @@
-"""Cookie Cats A/B test: does moving the first gate from level 30 to 40 change retention?"""
+
+"""Cookie Cats A/B test: impact of moving the first gate from level 30 to 40."""
+
 import pandas as pd
+import matplotlib.pyplot as plt
 from scipy.stats import chisquare, norm
 
-# 1. Load and check the data
+
+# 1. Load and validate the dataset
 df = pd.read_csv("cookie_cats.csv")
-rows = len(df)
-duplicates = df["userid"].duplicated().sum()
-missing = df.isna().sum().sum()
-df = df.drop_duplicates("userid").dropna()
 
-# 2. Group balance (sample ratio mismatch check against a 50/50 split)
-sizes = df["version"].value_counts().sort_index()
-srm_p = chisquare(sizes).pvalue
-
-
-# 3. Two-proportion z-test with a 95% confidence interval
-def compare(column):
-    group = df.groupby("version")[column]
-    rate, success, n = group.mean(), group.sum(), group.count()
-    diff = rate["gate_30"] - rate["gate_40"]
-    pooled = success.sum() / n.sum()
-    se_test = (pooled * (1 - pooled) * (1 / n).sum()) ** 0.5  # pooled, for the p-value
-    se_ci = (rate * (1 - rate) / n).sum() ** 0.5              # unpooled, for the interval
-    p_value = 2 * norm.sf(abs(diff / se_test))
-    return rate, diff, diff - 1.96 * se_ci, diff + 1.96 * se_ci, p_value
-
-
-results = {"1-day": compare("retention_1"), "7-day": compare("retention_7")}
-
-# 4. Decision, based on 7-day retention
-_, _, low, high, _ = results["7-day"]
-if low > 0:
-    decision = "Do not ship. Keep the gate at level 30."
-elif high < 0:
-    decision = "Ship. Move the gate fto level 40."
-else:
-    decision = "Keep testing. The data does not show a clear difference."
-
-# 5. Write the report
-report = [
-    "# Results",
-    "",
-    f"- Rows loaded: {rows:,}",
-    f"- Duplicate user IDs: {duplicates}",
-    f"- Missing values: {missing}",
-    f"- Group sizes: gate_30 = {sizes['gate_30']:,}, gate_40 = {sizes['gate_40']:,}",
-    f"- Group balance p-value: {srm_p:.4f}",
-    f"- Game rounds per player: median {df['sum_gamerounds'].median():.0f}, max {df['sum_gamerounds'].max():,}",
-    "",
-    "| Retention | gate_30 | gate_40 | Difference (points) | 95% CI | p-value |",
-    "|---|---|---|---|---|---|",
+required_columns = [
+    "userid",
+    "version",
+    "sum_gamerounds",
+    "retention_1",
+    "retention_7",
 ]
-for name, (rate, diff, lo, hi, p) in results.items():
-    report.append(
-        f"| {name} | {rate['gate_30']:.2%} | {rate['gate_40']:.2%} | {diff * 100:.2f} "
-        f"| {lo * 100:.2f} to {hi * 100:.2f} | {p:.4f} |"
-    )
-report += ["", f"**Decision:** {decision}", ""]
-if srm_p < 0.05:
-    report.append("**Caution:** the group sizes differ more than expected from a 50/50 split.")
 
-text = "\n".join(report)
-with open("results.md", "w") as f:
-    f.write(text)
-print(text)
+missing_columns = set(required_columns) - set(df.columns)
+if missing_columns:
+    raise ValueError(f"Dataset is missing columns: {sorted(missing_columns)}")
+
+rows_loaded = len(df)
+duplicate_users = df["userid"].duplicated().sum()
+missing_values = df[required_columns].isna().sum().sum()
+
+df = df.drop_duplicates("userid").dropna(subset=required_columns)
+
+expected_groups = ["gate_30", "gate_40"]
+unexpected_groups = set(df["version"].unique()) - set(expected_groups)
+
+if unexpected_groups:
+    raise ValueError(f"Unexpected experiment groups: {unexpected_groups}")
+
+group_sizes = df["version"].value_counts().reindex(
+    expected_groups, fill_value=0
+)
+
+if (group_sizes == 0).any():
+    raise ValueError("Both experiment groups must contain players.")
+
+# 2. Check sample ratio balance
+balance_p_value = chisquare(group_sizes).pvalue
+
+
+# 3. Compare retention using a two-proportion z-test
+def compare_retention(column):
+    grouped = df.groupby("version")[column]
+
+    rates = grouped.mean().reindex(expected_groups)
+    successes = grouped.sum().reindex(expected_groups)
+    sample_sizes = grouped.count().reindex(expected_groups)
+
+    # Positive difference means gate_30 has higher retention.
+    difference = rates["gate_30"] - rates["gate_40"]
+
+    pooled_rate = successes.sum() / sample_sizes.sum()
+
+    standard_error_test = (
+        pooled_rate
+        * (1 - pooled_rate)
+        * (1 / sample_sizes).sum()
+    ) ** 0.5
+
+    standard_error_ci = (
+        rates * (1 - rates) / sample_sizes
+    ).sum() ** 0.5
+
+    z_score = difference / standard_error_test
+    p_value = 2 * norm.sf(abs(z_score))
+
+    ci_low = difference - 1.96 * standard_error_ci
+    ci_high = difference + 1.96 * standard_error_ci
+
+    return rates, difference, ci_low, ci_high, p_value
+
+
+results = {
+    "1-day": compare_retention("retention_1"),
+    "7-day": compare_retention("retention_7"),
+}
+
+
+# 4. Make a retention comparison chart
+metrics = ["1-day", "7-day"]
+gate_30_rates = [results[m][0]["gate_30"] * 100 for m in metrics]
+gate_40_rates = [results[m][0]["gate_40"] * 100 for m in metrics]
+
+positions = range(len(metrics))
+bar_width = 0.35
+
+fig, ax = plt.subplots(figsize=(8, 5))
+
+bars_30 = ax.bar(
+    [p - bar_width / 2 for p in positions],
+    gate_30_rates,
+    bar_width,
+    label="Gate 30 (Control)",
+)
+
+bars_40 = ax.bar(
+    [p + bar_width / 2 for p in positions],
+    gate_40_rates,
+    bar_width,
+    label="Gate 40 (Test)",
+)
+
+ax.set_title("Player Retention: Gate 30 vs Gate 40", pad=15)
+ax.set_ylabel("Retention (%)")
+ax.set_xticks(list(positions))
+ax.set_xticklabels(metrics)
+ax.set_ylim(0, max(gate_30_rates + gate_40_rates) * 1.2)
+ax.legend()
+ax.grid(axis="y", alpha=0.25)
+ax.set_axisbelow(True)
+
+ax.bar_label(bars_30, fmt="%.2f%%", padding=3)
+ax.bar_label(bars_40, fmt="%.2f%%", padding=3)
+
+fig.tight_layout()
+fig.savefig("retention_comparison.png", dpi=200, bbox_inches="tight")
+plt.close(fig)
+
+
+# 5. Make a decision based on 7-day retention
+_, _, ci_low, ci_high, _ = results["7-day"]
+
+if ci_low > 0:
+    decision = "Do not move the gate. Gate 30 has higher 7-day retention."
+elif ci_high < 0:
+    decision = "Move the gate to level 40. Gate 40 has higher 7-day retention."
+else:
+    decision = "No clear difference. More evidence may be needed."
+
+
+# 6. Generate the results report
+report = [
+    "# Cookie Cats A/B Test Results",
+    "",
+    "## Data quality",
+    "",
+    f"- Rows loaded: {rows_loaded:,}",
+    f"- Duplicate user IDs: {duplicate_users:,}",
+    f"- Missing values in required columns: {missing_values:,}",
+    f"- Rows remaining after cleaning: {len(df):,}",
+    f"- Gate 30 players: {group_sizes['gate_30']:,}",
+    f"- Gate 40 players: {group_sizes['gate_40']:,}",
+    f"- Sample ratio check p-value: {balance_p_value:.4f}",
+    f"- Median game rounds: {df['sum_gamerounds'].median():.0f}",
+    f"- Maximum game rounds: {df['sum_gamerounds'].max():,}",
+    "",
+    "## Retention results",
+    "",
+    "Positive differences favor gate 30.",
+    "",
+    "| Metric | Gate 30 | Gate 40 | Difference (pp) | 95% CI (pp) | p-value |",
+    "|---|---:|---:|---:|---:|---:|",
+]
+
+for metric, (rates, diff, low, high, p_value) in results.items():
+    report.append(
+        f"| {metric} | {rates['gate_30']:.2%} | "
+        f"{rates['gate_40']:.2%} | {diff * 100:.2f} | "
+        f"{low * 100:.2f} to {high * 100:.2f} | {p_value:.4f} |"
+    )
+
+report += [
+    "",
+    "## Recommendation",
+    "",
+    f"**{decision}**",
+    "",
+    "## Sample ratio check",
+    "",
+    f"The sample ratio check returned a p-value of {balance_p_value:.4f}.",
+]
+
+if balance_p_value < 0.05:
+    report.append(
+        "The group sizes differ more than expected under a 50/50 allocation. "
+        "Investigate the assignment process before relying on the experiment."
+    )
+else:
+    report.append(
+        "The sample ratio check did not detect a significant departure "
+        "from a 50/50 allocation."
+    )
+
+report += [
+    "",
+    "## Visualization",
+    "",
+    "![Retention comparison](retention_comparison.png)",
+    "",
+    "## Limitations",
+    "",
+    "- The dataset measures retention and game rounds, not revenue.",
+    "- Player characteristics such as country and device are unavailable.",
+    "- Two retention metrics are tested without a multiple-comparison correction.",
+    "- The confidence intervals use a normal approximation.",
+    "- A sample ratio issue, if present, should be investigated before making "
+    "a final product decision.",
+    "",
+]
+
+report_text = "\n".join(report)
+
+with open("results.md", "w", encoding="utf-8") as file:
+    file.write(report_text)
+
+print(report_text)
+print("\nChart saved as retention_comparison.png")
